@@ -1,121 +1,10 @@
-const nodemailer = require('nodemailer');
 const { calcularTier } = require('../lib/tier');
 const { simularCaminho, textosDasRespostas } = require('../lib/quiz');
-const { validarContato, sinaisMeta } = require('../lib/validacao');
+const { validarContato, sinaisMeta, origemDoLead, validarAtualizacao } = require('../lib/validacao');
+const { dadosTecnicos, dadosDoContato, enviarEventoMeta } = require('../lib/meta');
+const { enviarEmail } = require('../lib/notificacao');
+const { camposDasRespostas, textoDasRespostas, tierDoFormulario, CAMPANHA_WHATSAPP } = require('../lib/formMeta');
 const { supabase, senhaDashboardValida, hashDoIp, excedeLimite, leadRepetido } = require('../lib/seguranca');
-
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.GMAIL_EMAIL,
-    pass: process.env.GMAIL_PASSWORD
-  }
-});
-
-const crypto = require('crypto');
-
-const sha256 = (valor) => crypto.createHash('sha256').update(valor).digest('hex');
-
-function normalizarTelefone(telefone) {
-  const digitos = String(telefone || '').replace(/\D/g, '');
-  if (!digitos) return null;
-  return digitos.startsWith('55') && digitos.length >= 12 ? digitos : `55${digitos}`;
-}
-
-async function enviarMetaCapi({ lead, nome, email, telefone, eventId, fbp, fbc, sourceUrl }, req) {
-  const token = process.env.META_CAPI_TOKEN;
-  if (!token) {
-    console.log('⚠️ META_CAPI_TOKEN ausente: evento Meta não enviado');
-    return false;
-  }
-
-  try {
-    const datasetId = process.env.META_DATASET_ID || '2584671361927257';
-    const versao = process.env.META_GRAPH_VERSION || 'v25.0';
-    const partes = String(nome).trim().toLowerCase().split(/\s+/);
-    const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-
-    const userData = {
-      em: [sha256(String(email).trim().toLowerCase())],
-      fn: [sha256(partes[0])],
-      ln: partes.length > 1 ? [sha256(partes[partes.length - 1])] : undefined,
-      country: [sha256('br')],
-      external_id: [sha256(String(lead.id))],
-      client_user_agent: req.headers['user-agent'] || undefined,
-      client_ip_address: ip || undefined,
-      fbp: fbp || undefined,
-      fbc: fbc || undefined
-    };
-    const ph = normalizarTelefone(telefone);
-    if (ph) userData.ph = [sha256(ph)];
-
-    const payload = {
-      access_token: token,
-      data: [{
-        event_name: 'Lead',
-        event_time: Math.floor(Date.now() / 1000),
-        event_id: eventId || crypto.randomUUID(),
-        action_source: 'website',
-        event_source_url: /^https?:\/\//.test(sourceUrl || '') ? sourceUrl : undefined,
-        user_data: userData
-      }]
-    };
-    if (process.env.META_TEST_EVENT_CODE) {
-      payload.test_event_code = process.env.META_TEST_EVENT_CODE;
-    }
-
-    const resposta = await fetch(`https://graph.facebook.com/${versao}/${datasetId}/events`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(8000)
-    });
-    const corpo = await resposta.json().catch(() => ({}));
-
-    if (!resposta.ok) {
-      console.error('❌ Meta CAPI erro:', resposta.status, JSON.stringify(corpo.error || corpo));
-      return false;
-    }
-    console.log('✅ Meta CAPI: eventos recebidos =', corpo.events_received);
-    return true;
-  } catch (error) {
-    console.error('❌ Meta CAPI falhou:', error.message);
-    return false;
-  }
-}
-
-async function enviarEmail(dados) {
-  try {
-    const mensagem = `
-🎯 NOVO LEAD QUALIFICADO - GRUPO RZ
-
-📌 INFORMAÇÕES PESSOAIS
-Nome: ${dados.nome}
-Email: ${dados.email}
-Telefone: ${dados.telefone}
-Profissão: ${dados.profissao}
-
-📋 RESPOSTAS DO QUIZ:
-${dados.respostas}
-
----
-Dashboard: https://dashboard-deploy-zeta-drab.vercel.app
-    `.trim();
-
-    await transporter.sendMail({
-      from: process.env.GMAIL_EMAIL,
-      to: process.env.GMAIL_EMAIL,
-      subject: `🎯 Novo Lead Qualificado - ${dados.nome}`,
-      text: mensagem
-    });
-
-    console.log('✅ Email enviado com sucesso');
-    return true;
-  } catch (error) {
-    console.error('❌ Erro ao enviar email:', error.message);
-    return false;
-  }
-}
 
 const LIMITE_LEADS_POR_HORA = Number(process.env.LIMITE_LEADS_HORA) || 10;
 
@@ -126,7 +15,7 @@ function recusar(res, status, motivo) {
 
 module.exports = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, x-dashboard-password');
 
   if (req.method === 'OPTIONS') {
@@ -160,20 +49,39 @@ module.exports = async (req, res) => {
         .map((texto, i) => `${i + 1}. ${texto || '-'}`)
         .join('\n');
 
-      const insert = await supabase('leads', {
+      const tier = calcularTier('qualified', body.respostas_idx);
+      const sinais = sinaisMeta(body);
+      const camposBase = {
+        nome,
+        email,
+        telefone,
+        profissao,
+        responses: respostas,
+        ending_type: 'qualified',
+        tier,
+        ip_hash: ipHash
+      };
+      // Origem e sinais da Meta: colunas novas (migração supabase/2026-10-19-origem-leads.sql)
+      const camposOrigem = {
+        ...origemDoLead(body),
+        fbc: sinais.fbc || null,
+        fbp: sinais.fbp || null,
+        event_id: sinais.eventId || null,
+        event_source_url: sinais.sourceUrl || null
+      };
+
+      const inserir = (campos) => supabase('leads', {
         method: 'POST',
         headers: { Prefer: 'return=representation' },
-        body: JSON.stringify({
-          nome,
-          email,
-          telefone,
-          profissao,
-          responses: respostas,
-          ending_type: 'qualified',
-          tier: calcularTier('qualified', body.respostas_idx),
-          ip_hash: ipHash
-        })
+        body: JSON.stringify(campos)
       });
+
+      let insert = await inserir({ ...camposBase, ...camposOrigem });
+      if (!insert.ok && insert.status === 400) {
+        // Sem a migração aplicada as colunas novas não existem: salva o lead sem elas para não perdê-lo
+        console.error('⚠️ Colunas de origem indisponíveis, salvando lead sem elas:', await insert.text());
+        insert = await inserir(camposBase);
+      }
 
       if (!insert.ok) {
         console.error('Erro ao salvar lead:', insert.status, await insert.text());
@@ -183,19 +91,18 @@ module.exports = async (req, res) => {
       const [lead] = await insert.json();
       console.log(`✅ Lead salvo: ${nome}`);
 
-      const sinais = sinaisMeta(body);
       await Promise.allSettled([
         enviarEmail({ nome, email, telefone, profissao, respostas }),
-        enviarMetaCapi({
-          lead,
-          nome,
-          email,
-          telefone,
+        enviarEventoMeta({
+          eventName: 'Lead',
           eventId: sinais.eventId,
-          fbp: sinais.fbp,
-          fbc: sinais.fbc,
-          sourceUrl: sinais.sourceUrl
-        }, req)
+          sourceUrl: sinais.sourceUrl,
+          userData: {
+            ...dadosDoContato({ nome, email, telefone, externalId: lead.id }),
+            ...dadosTecnicos(req, sinais)
+          },
+          customData: { lead_tier: tier, content_name: 'Quiz Grupo RZ' }
+        })
       ]);
 
       return res.json({
@@ -217,6 +124,75 @@ module.exports = async (req, res) => {
       }
       const leads = await list.json();
       return res.json(leads.map(({ ip_hash, ...resto }) => resto));
+    }
+
+    if (req.method === 'PATCH') {
+      if (!senhaDashboardValida(req)) {
+        return res.status(401).json({ error: 'Não autorizado' });
+      }
+
+      const id = String((req.query && req.query.id) || '');
+      if (!/^\d{1,18}$/.test(id)) return res.status(400).json({ error: 'Lead inválido' });
+
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const atualizacao = validarAtualizacao(body);
+      if (!atualizacao.ok) return res.status(400).json({ error: `Campo inválido: ${atualizacao.motivo}` });
+      const campos = { ...atualizacao.campos };
+
+      const atual = await supabase(`leads?id=eq.${id}&select=id,etapa,origem,responses`);
+      if (!atual.ok) {
+        const detalhe = await atual.text();
+        console.error('Erro ao ler lead:', atual.status, detalhe);
+        const semMigracao = detalhe.includes('etapa');
+        return res.status(500).json({
+          error: semMigracao ? 'O banco ainda não tem as colunas do CRM (rode a migração 2026-10-19-crm-kanban.sql)' : 'Erro ao ler lead'
+        });
+      }
+      const [anterior] = await atual.json();
+      if (!anterior) return res.status(404).json({ error: 'Lead não encontrado' });
+
+      // Capital, prazo e experiência só existem nos leads do WhatsApp e do formulário (o quiz tem outras perguntas)
+      if (Object.keys(atualizacao.qualificacao).length) {
+        if (!['whatsapp', 'formulario_meta'].includes(anterior.origem)) {
+          return res.status(400).json({ error: 'Qualificação editável só em leads do WhatsApp ou do formulário' });
+        }
+        const qualificacao = { ...camposDasRespostas(anterior.responses), ...atualizacao.qualificacao };
+        campos.tier = tierDoFormulario(qualificacao);
+        campos.ending_type = campos.tier === 'desqualificado' ? 'notQualified' : 'qualified';
+        campos.responses = textoDasRespostas(qualificacao);
+      }
+      // Anúncio de origem: informado à mão só nos leads do WhatsApp (os demais vêm com UTM)
+      if (atualizacao.anuncio !== undefined) {
+        if (anterior.origem !== 'whatsapp') return res.status(400).json({ error: 'Anúncio editável só em leads do WhatsApp' });
+        campos.utm_content = atualizacao.anuncio;
+        campos.utm_campaign = atualizacao.anuncio ? CAMPANHA_WHATSAPP : null;
+      }
+
+      const mudouEtapa = campos.etapa && campos.etapa !== anterior.etapa;
+      if (mudouEtapa) campos.etapa_atualizada_em = new Date().toISOString();
+
+      const update = await supabase(`leads?id=eq.${id}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=representation' },
+        body: JSON.stringify(campos)
+      });
+      if (!update.ok) {
+        console.error('Erro ao atualizar lead:', update.status, await update.text());
+        return res.status(500).json({ error: 'Erro ao atualizar lead' });
+      }
+      const [lead] = await update.json();
+
+      if (mudouEtapa) {
+        const historico = await supabase('lead_historico', {
+          method: 'POST',
+          body: JSON.stringify({ lead_id: Number(id), etapa_anterior: anterior.etapa || null, etapa_nova: campos.etapa })
+        });
+        if (!historico.ok) console.error('⚠️ Histórico de etapa não salvo:', historico.status, await historico.text());
+        console.log(`🔀 Lead ${id}: ${anterior.etapa || '-'} → ${campos.etapa}`);
+      }
+
+      const { ip_hash, ...resto } = lead;
+      return res.json(resto);
     }
 
     return res.status(405).json({ error: 'Método não permitido' });
