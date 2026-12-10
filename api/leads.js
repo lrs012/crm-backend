@@ -1,7 +1,7 @@
 const { calcularTier } = require('../lib/tier');
 const { simularCaminho, textosDasRespostas } = require('../lib/quiz');
 const { validarContato, sinaisMeta, origemDoLead, validarAtualizacao } = require('../lib/validacao');
-const { dadosTecnicos, dadosDoContato, enviarEventoMeta } = require('../lib/meta');
+const { dadosTecnicos, dadosDoContato, enviarEventoMeta, enviarEventoDeEtapa, TIERS_QUALIFICADOS, EVENTOS_DE_ETAPA } = require('../lib/meta');
 const { enviarEmail } = require('../lib/notificacao');
 const { camposDasRespostas, textoDasRespostas, tierDoFormulario, CAMPANHA_WHATSAPP } = require('../lib/formMeta');
 const { supabase, senhaDashboardValida, hashDoIp, excedeLimite, leadRepetido } = require('../lib/seguranca');
@@ -91,19 +91,27 @@ module.exports = async (req, res) => {
       const [lead] = await insert.json();
       console.log(`✅ Lead salvo: ${nome}`);
 
-      await Promise.allSettled([
+      const userData = {
+        ...dadosDoContato({ nome, email, telefone, externalId: lead.id }),
+        ...dadosTecnicos(req, sinais)
+      };
+      const customData = { lead_tier: tier, content_name: 'Quiz Grupo RZ' };
+
+      const envios = [
         enviarEmail({ nome, email, telefone, profissao, respostas }),
-        enviarEventoMeta({
-          eventName: 'Lead',
-          eventId: sinais.eventId,
+        enviarEventoMeta({ eventName: 'Lead', eventId: sinais.eventId, sourceUrl: sinais.sourceUrl, userData, customData })
+      ];
+      // Sinal limpo para otimizar a campanha: só padrão ouro e imediato (só servidor, sem par no pixel)
+      if (TIERS_QUALIFICADOS.has(tier)) {
+        envios.push(enviarEventoMeta({
+          eventName: 'LeadQualificado',
+          eventId: `${sinais.eventId || lead.id}-qualificado`,
           sourceUrl: sinais.sourceUrl,
-          userData: {
-            ...dadosDoContato({ nome, email, telefone, externalId: lead.id }),
-            ...dadosTecnicos(req, sinais)
-          },
-          customData: { lead_tier: tier, content_name: 'Quiz Grupo RZ' }
-        })
-      ]);
+          userData,
+          customData
+        }));
+      }
+      await Promise.allSettled(envios);
 
       return res.json({
         success: true,
@@ -171,6 +179,13 @@ module.exports = async (req, res) => {
       const mudouEtapa = campos.etapa && campos.etapa !== anterior.etapa;
       if (mudouEtapa) campos.etapa_atualizada_em = new Date().toISOString();
 
+      // Lead que já esteve nessa etapa (card movido para trás e de volta) não gera evento de novo
+      let jaPassouPelaEtapa = false;
+      if (mudouEtapa && EVENTOS_DE_ETAPA[campos.etapa]) {
+        const passagens = await supabase(`lead_historico?lead_id=eq.${id}&etapa_nova=eq.${campos.etapa}&select=id&limit=1`);
+        jaPassouPelaEtapa = passagens.ok && (await passagens.json()).length > 0;
+      }
+
       const update = await supabase(`leads?id=eq.${id}`, {
         method: 'PATCH',
         headers: { Prefer: 'return=representation' },
@@ -189,6 +204,9 @@ module.exports = async (req, res) => {
         });
         if (!historico.ok) console.error('⚠️ Histórico de etapa não salvo:', historico.status, await historico.text());
         console.log(`🔀 Lead ${id}: ${anterior.etapa || '-'} → ${campos.etapa}`);
+
+        // Entrou no Grupo / Investiu viram evento na Meta, uma vez por lead e etapa
+        if (EVENTOS_DE_ETAPA[campos.etapa] && !jaPassouPelaEtapa) await enviarEventoDeEtapa(lead, campos.etapa);
       }
 
       const { ip_hash, ...resto } = lead;
