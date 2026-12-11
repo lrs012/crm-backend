@@ -3,7 +3,7 @@ const { simularCaminho, textosDasRespostas } = require('../lib/quiz');
 const { validarContato, sinaisMeta, origemDoLead, validarAtualizacao } = require('../lib/validacao');
 const { dadosTecnicos, dadosDoContato, enviarEventoMeta, enviarEventoDeEtapa, TIERS_QUALIFICADOS, EVENTOS_DE_ETAPA } = require('../lib/meta');
 const { enviarEmail } = require('../lib/notificacao');
-const { camposDasRespostas, textoDasRespostas, tierDoFormulario, CAMPANHA_WHATSAPP } = require('../lib/formMeta');
+const { camposDasRespostas, textoDasRespostas, tierDoFormulario, respostasEditaveis, CAMPANHA_WHATSAPP } = require('../lib/formMeta');
 const { supabase, senhaDashboardValida, hashDoIp, excedeLimite, leadRepetido } = require('../lib/seguranca');
 
 const LIMITE_LEADS_POR_HORA = Number(process.env.LIMITE_LEADS_HORA) || 10;
@@ -163,6 +163,10 @@ module.exports = async (req, res) => {
       if (Object.keys(atualizacao.qualificacao).length) {
         if (!['whatsapp', 'formulario_meta'].includes(anterior.origem)) {
           return res.status(400).json({ error: 'Qualificação editável só em leads do WhatsApp ou do formulário' });
+        }
+        // Formulários com outras perguntas (ex.: Valparaíso) não cabem nas opções de capital/prazo do dashboard
+        if (anterior.responses && !respostasEditaveis(anterior.responses)) {
+          return res.status(400).json({ error: 'Este formulário tem outras perguntas: a qualificação não é editável no dashboard' });
         }
         const qualificacao = { ...camposDasRespostas(anterior.responses), ...atualizacao.qualificacao };
         campos.tier = tierDoFormulario(qualificacao);
