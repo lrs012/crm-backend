@@ -2,6 +2,7 @@ const crypto = require('crypto');
 const { supabase } = require('../lib/seguranca');
 const { linhaDoLead } = require('../lib/formMeta');
 const { enviarEmail } = require('../lib/notificacao');
+const { enviarQualificacaoDoFormulario } = require('../lib/meta');
 
 // Busca os leads dos formulários instantâneos na Meta e grava na tabela `leads`.
 // Chamado pelo pg_cron do Supabase (a cada 10 min) e pelo cron diário da Vercel.
@@ -62,7 +63,7 @@ module.exports = async (req, res) => {
   if (!process.env.META_PAGE_TOKEN) return res.status(500).json({ error: 'META_PAGE_TOKEN ausente' });
 
   const desde = Math.floor(Date.now() / 1000) - JANELA_HORAS * 3600;
-  const resumo = { formularios: 0, recebidos: 0, novos: 0, erros: [] };
+  const resumo = { formularios: 0, recebidos: 0, novos: 0, qualificadosMeta: 0, erros: [] };
 
   // Se a listagem falhar, segue só com os ids fixos (sem perguntas = regra do formulário v3)
   let formularios = [];
@@ -97,6 +98,9 @@ module.exports = async (req, res) => {
           .filter((l) => l.ending_type === 'qualified')
           .map((l) => enviarEmail({ ...l, respostas: l.responses, origem: 'Formulário Meta' }))
       );
+      // Evento de qualidade (Conversion Leads): só padrão ouro e imediato, com o lead_id da Meta
+      const enviados = await Promise.allSettled(novos.map((l) => enviarQualificacaoDoFormulario(l)));
+      resumo.qualificadosMeta += enviados.filter((r) => r.status === 'fulfilled' && r.value === true).length;
     } catch (error) {
       console.error(`❌ Sync formulário ${formId}:`, error.message);
       resumo.erros.push({ formId, erro: error.message.slice(0, 300) });
